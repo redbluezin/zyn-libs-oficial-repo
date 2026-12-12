@@ -3,7 +3,7 @@ context socket
 context json
 
 # ============================================================
-# TOSEN - HTTP CLIENT
+# TOSEN - HTTP CLIENT 0.4
 # ============================================================
 
 # ============================================================
@@ -49,12 +49,13 @@ parse_url = fn:{{url}, {
     scheme = "http"
     rest = url
 
+    # Remove protocolo.
     if:{rest:startswith:{"https://"}, {
         scheme = "https"
-        rest = rest[slice:{8}]
+        rest = rest[slice:{8, None}]
     }, {
         if:{rest:startswith:{"http://"}, {
-            rest = rest[slice:{7}]
+            rest = rest[slice:{7, None}]
         }, {
             raise:{ValueError:{"URL precisa começar com http:// ou https://"}}
         }}
@@ -85,7 +86,7 @@ parse_url = fn:{{url}, {
     path = "/"
 
     if:{host_end < len:{rest}, {
-        path = rest[slice:{host_end}]
+        path = rest[slice:{host_end, None}]
 
         if:{path:startswith:{"?"}, {
             path = "/" + path
@@ -107,13 +108,9 @@ parse_url = fn:{{url}, {
     colon = host:find:{":"}
 
     if:{colon != -1, {
-        port_text = host[slice:{colon + 1}]
+        port_text = host[slice:{colon + 1, None}]
 
-        if:{port_text == "", {
-            raise:{ValueError:{"Porta não informada na URL"}}
-        }}
-
-        if:{not port_text:isdigit:{}, {
+        if:{port_text == "" or not port_text:isdigit:{}, {
             raise:{ValueError:{"Porta inválida: " + port_text}}
         }}
 
@@ -146,7 +143,7 @@ parse_response = fn:{{raw, url, method}, {
     }}
 
     header_text = raw[slice:{0, separator}]
-    response_body = raw[slice:{separator + 4}]
+    response_body = raw[slice:{separator + 4, None}]
 
     lines = header_text:splitlines:{}
 
@@ -243,10 +240,7 @@ parse_response = fn:{{raw, url, method}, {
 request = fn:{{method, url, **kwargs}, {
     [scheme, host, port, path] = parse_url:{url}
 
-    # --------------------------------------------------------
     # HEADERS
-    # --------------------------------------------------------
-
     host_header = host
 
     if:{(scheme == "http" and port != 80) or (scheme == "https" and port != 443), {
@@ -256,7 +250,7 @@ request = fn:{{method, url, **kwargs}, {
     headers = [
         "Host" = host_header,
         "Connection" = "close",
-        "User-Agent" = "Tosen/0.3",
+        "User-Agent" = "Tosen/0.4",
         "Accept" = "*/*",
         "Accept-Encoding" = "identity"
     ]
@@ -267,10 +261,7 @@ request = fn:{{method, url, **kwargs}, {
         headers:update:{custom_headers}
     }}
 
-    # --------------------------------------------------------
     # REQUEST BODY
-    # --------------------------------------------------------
-
     body = ""
 
     data = kwargs:get:{"data", None}
@@ -293,10 +284,7 @@ request = fn:{{method, url, **kwargs}, {
         headers["Content-Length"] = str:{len:{body}}
     }}
 
-    # --------------------------------------------------------
     # CONNECTION
-    # --------------------------------------------------------
-
     timeout = kwargs:get:{"timeout", None}
     verify = kwargs:get:{"verify", True}
 
@@ -311,10 +299,7 @@ request = fn:{{method, url, **kwargs}, {
         conn:settimeout:{timeout}
     }}
 
-    # --------------------------------------------------------
     # BUILD REQUEST
-    # --------------------------------------------------------
-
     packet = method + " " + path + " HTTP/1.0\r\n"
 
     for:{[key, value], headers:items:{}, {
@@ -323,16 +308,10 @@ request = fn:{{method, url, **kwargs}, {
 
     packet = packet + "\r\n" + body
 
-    # --------------------------------------------------------
     # SEND
-    # --------------------------------------------------------
-
     conn:sendall:{packet}
 
-    # --------------------------------------------------------
     # RECEIVE
-    # --------------------------------------------------------
-
     raw = ""
 
     while:{True, {
@@ -347,10 +326,7 @@ request = fn:{{method, url, **kwargs}, {
 
     conn:close:{}
 
-    # --------------------------------------------------------
     # PARSE
-    # --------------------------------------------------------
-
     return:{parse_response:{raw, url, method}}
 }}
 
