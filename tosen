@@ -1,0 +1,1 @@
+base = fn : {{a},{print:{"disse: ",a}}}
