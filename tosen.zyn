@@ -26,6 +26,7 @@ Response = class:{
         if:{self:status_code >= 400, {
             raise:{Exception:{f"HTTP error {self:status_code}: {self:reason}"}}
         }}
+        return:{None}
     }}
 }
 
@@ -37,19 +38,47 @@ parse_url = fn:{{url}, {
     scheme = "http"
     rest = url
 
-    if:{"https://" in url, {
+    if:{rest:startswith:{"https://"}, {
         scheme = "https"
-        rest = url:replace:{"https://", ""}
+        rest = rest[slice:{8}]
     }, {
-        rest = url:replace:{"http://", ""}
+        if:{rest:startswith:{"http://"}, {
+            rest = rest[slice:{7}]
+        }, {
+            raise:{ValueError:{"URL deve começar com http:// ou https://"}}
+        }}
     }}
 
-    parts = rest:split:{"/", 1}
-    host = parts[0]
+    fragment = rest:find:{"#"}
+    if:{fragment != -1, {
+        rest = rest[slice:{0, fragment}]
+    }}
+
+    slash = rest:find:{"/"}
+    question = rest:find:{"?"}
+
+    host_end = len:{rest}
+
+    if:{slash != -1 and slash < host_end, {
+        host_end = slash
+    }}
+
+    if:{question != -1 and question < host_end, {
+        host_end = question
+    }}
+
+    host = rest[slice:{0, host_end}]
     path = "/"
 
-    if:{len:{parts} > 1, {
-        path = "/" + parts[1]
+    if:{host_end < len:{rest}, {
+        path = rest[slice:{host_end}]
+        if:{path:startswith:{"?"}, {
+            path = "/" + path
+        }}
+    }}
+
+    if:{host == "", {
+        raise:{ValueError:{"Host inválido"}}
     }}
 
     port = 80
@@ -78,12 +107,11 @@ request = fn:{{method, url, **kwargs}, {
     headers = [
         "Host" = host,
         "Connection" = "close",
-        "User-Agent" = "Zyn-Requests/0.1",
+        "User-Agent" = "Tosen/0.1",
         "Accept" = "*/*"
     ]
 
     custom_headers = kwargs:get:{"headers", [=]}
-
     headers:update:{custom_headers}
 
     body = ""
@@ -105,21 +133,20 @@ request = fn:{{method, url, **kwargs}, {
         headers["Content-Length"] = str:{len:{body}}
     }}
 
-    # Cria a conexão TCP/TLS.
+    timeout = kwargs:get:{"timeout", None}
+    verify = kwargs:get:{"verify", True}
+
     conn = socket:connect:{
         host,
         port,
         tls = scheme == "https",
-        verify = kwargs:get:{"verify", True}
+        verify = verify
     }
-
-    timeout = kwargs:get:{"timeout", None}
 
     if:{timeout != None, {
         conn:settimeout:{timeout}
     }}
 
-    # Monta a requisição HTTP.
     packet = method + " " + path + " HTTP/1.1\r\n"
 
     for:{[key, value], headers:items:{}, {
@@ -130,7 +157,7 @@ request = fn:{{method, url, **kwargs}, {
 
     conn:sendall:{packet}
 
-    # Lê a resposta até o servidor fechar a conexão.
+    # Lê a resposta.
     raw = ""
 
     while:{True, {
@@ -145,7 +172,7 @@ request = fn:{{method, url, **kwargs}, {
 
     conn:close:{}
 
-    # Separa cabeçalhos e corpo.
+    # Separa cabeçalho e corpo.
     separator = raw:find:{"\r\n\r\n"}
 
     if:{separator == -1, {
@@ -156,13 +183,23 @@ request = fn:{{method, url, **kwargs}, {
     response_body = raw[slice:{separator + 4}]
 
     lines = header_text:splitlines:{}
+
+    if:{len:{lines} == 0, {
+        raise:{IOError:{"Resposta HTTP sem cabeçalhos"}}
+    }}
+
     status_parts = lines[0]:split:{}
+
+    if:{len:{status_parts} < 2, {
+        raise:{IOError:{"Status HTTP inválido"}}
+    }}
 
     status_code = int:{status_parts[1]}
     reason = ""
 
     if:{len:{status_parts} > 2, {
-        reason = " ".join:{status_parts[slice:{2, None}]}
+        reason_parts = status_parts[slice:{2, None}]
+        reason = " ":join:{reason_parts}
     }}
 
     response_headers = [=]
