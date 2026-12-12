@@ -1,0 +1,317 @@
+# Loiga 0.2 — servidor HTTP para Zyn 1.0-c
+context socket
+
+LoigaResponse = class:{
+    init = fn:{{self, body = "", status_code = 200, headers = [=]}, {
+        self:body = str:{body}
+        self:status_code = status_code
+        self:headers = headers
+    }}
+    set_cookie = fn:{{self, name, value, path = "/", max_age = None, http_only = True, secure = False}, {
+        cookie = name + "=" + value + "; Path=" + path
+        if:{max_age != None, {cookie = cookie + "; Max-Age=" + str:{max_age}}}
+        if:{http_only, {cookie = cookie + "; HttpOnly"}}
+        if:{secure, {cookie = cookie + "; Secure"}}
+        self:headers["Set-Cookie"] = cookie
+    }}
+    delete_cookie = fn:{{self, name, path = "/"}, {
+        self:headers["Set-Cookie"] = name + "=; Path=" + path + "; Max-Age=0; HttpOnly"
+    }}
+}
+
+LoigaRequest = class:{
+    init = fn:{{self}, {
+        self:method = "GET"
+        self:path = "/"
+        self:query_string = ""
+        self:version = "HTTP/1.1"
+        self:headers = [=]
+        self:body = ""
+        self:text = ""
+        self:args = [=]
+        self:query_params = self:args
+        self:form = [=]
+        self:cookies = [=]
+        self:path_params = [=]
+        self:remote_addr = ""
+    }}
+}
+
+Response = LoigaResponse
+Request = LoigaRequest
+
+_decode = fn:{{s}, {
+    out = ""
+    i = 0
+    while:{i < len:{s}, {
+        c = s[i]
+        if:{c == "+", {out = out + " "}, {
+            if:{c == "%" and i + 2 < len:{s}, {
+                h = s[slice:{i + 1, i + 3}]
+                n = 0
+                digits = "0123456789abcdef"
+                a = digits:find:{h[0]:lower:{}}
+                b = digits:find:{h[1]:lower:{}}
+                if:{a >= 0 and b >= 0, {
+                    n = a * 16 + b
+                    out = out + chr:{n}
+                    i = i + 2
+                }, {out = out + c}}
+            }, {out = out + c}}
+        }}
+        i = i + 1
+    }}
+    return:{out}
+}}
+
+_parse_pairs = fn:{{raw}, {
+    result = [=]
+    if:{raw == "", {return:{result}}}
+    for:{part, raw:split:{"&"}, {
+        pair = part:split:{"="}
+        key = _decode:{pair[0]}
+        val = ""
+        if:{len:{pair} > 1, {val = _decode:{pair[1]}}}
+        result[key] = val
+    }}
+    return:{result}
+}}
+
+_reason = fn:{{code}, {
+    reasons = [200 = "OK", 201 = "Created", 204 = "No Content", 301 = "Moved Permanently", 302 = "Found", 304 = "Not Modified", 400 = "Bad Request", 401 = "Unauthorized", 403 = "Forbidden", 404 = "Not Found", 405 = "Method Not Allowed", 413 = "Payload Too Large", 500 = "Internal Server Error", 501 = "Not Implemented"]
+    return:{reasons:get:{code, "Unknown"}}
+}}
+
+_mime = fn:{{path}, {
+    if:{path:endswith:{".html"} or path:endswith:{".htm"}, {return:{"text/html; charset=utf-8"}}}
+    if:{path:endswith:{".css"}, {return:{"text/css; charset=utf-8"}}}
+    if:{path:endswith:{".js"}, {return:{"application/javascript; charset=utf-8"}}}
+    if:{path:endswith:{".json"}, {return:{"application/json; charset=utf-8"}}}
+    if:{path:endswith:{".txt"}, {return:{"text/plain; charset=utf-8"}}}
+    if:{path:endswith:{".svg"}, {return:{"image/svg+xml"}}}
+    if:{path:endswith:{".png"}, {return:{"image/png"}}}
+    if:{path:endswith:{".jpg"} or path:endswith:{".jpeg"}, {return:{"image/jpeg"}}}
+    if:{path:endswith:{".gif"}, {return:{"image/gif"}}}
+    return:{"application/octet-stream"}
+}}
+
+Loiga = class:{
+    init = fn:{{self, static_folder = "static", static_url_path = "/static"}, {
+        self:routes = []
+        self:static_folder = static_folder
+        self:static_url_path = static_url_path
+        self:running = False
+        self:server = None
+    }}
+
+    route = fn:{{self, path, handler, methods = ["GET"]}, {
+        entry = [path = path, handler = handler, methods = methods]
+        self:routes:append:{entry}
+        return:{handler}
+    }}
+
+    get = fn:{{self, path, handler}, {return:{self:route:{path, handler, ["GET"]}}}}
+    post = fn:{{self, path, handler}, {return:{self:route:{path, handler, ["POST"]}}}}
+    put = fn:{{self, path, handler}, {return:{self:route:{path, handler, ["PUT"]}}}}
+    delete = fn:{{self, path, handler}, {return:{self:route:{path, handler, ["DELETE"]}}}}
+
+    match_path = fn:{{self, pattern, actual}, {
+        params = [=]
+        p = pattern:split:{"/"}
+        a = actual:split:{"/"}
+        if:{len:{p} != len:{a}, {return:{[False, params]}}}
+        for:{i, range:{len:{p}}, {
+            part = p[i]
+            value = a[i]
+            if:{len:{part} >= 2 and part[0] == "<" and part[-1] == ">", {
+                name = part[slice:{1, len:{part} - 1}]
+                params[name] = _decode:{value}
+            }, {
+                if:{part != value, {return:{[False, params]}}}
+            }}
+        }}
+        return:{[True, params]}
+    }}
+
+    find_route = fn:{{self, method, path}, {
+        for:{entry, self:routes, {
+            if:{method in entry["methods"], {
+                matched = self:match_path:{entry["path"], path}
+                if:{matched[0], {return:{[entry["handler"], matched[1], True]}}}
+            }}
+        }}
+        return:{[None, [=], False]}
+    }}
+
+    read_request = fn:{{self, conn, remote_addr}, {
+        req = LoigaRequest:{}
+        req:remote_addr = remote_addr
+        line = conn:recvline:{}
+        if:{line == "", {return:{None}}}
+        bits = line:strip:{}:split:{" "}
+        if:{len:{bits} < 3, {return:{None}}}
+        req:method = bits[0]
+        target = bits[1]
+        req:version = bits[2]
+        if:{"?" in target, {
+            pieces = target:split:{"?"}
+            req:path = pieces[0]
+            if:{len:{pieces} > 1, {req:query_string = pieces[1]}}
+        }, {req:path = target}}
+        req:args = _parse_pairs:{req:query_string}
+        req:query_params = req:args
+        while:{True, {
+            hline = conn:recvline:{}
+            if:{hline == "" or hline == "\r\n" or hline == "\n", {break:{}}}
+            colon = hline:find:{":"}
+            if:{colon > 0, {
+                key = hline[slice:{0, colon}]:strip:{}:lower:{}
+                val = hline[slice:{colon + 1, None}]:strip:{}
+                req:headers[key] = val
+            }}
+        }}
+        cookie_line = req:headers:get:{"cookie", ""}
+        if:{cookie_line != "", {
+            for:{cookie, cookie_line:split:{";"}, {
+                kv = cookie:strip:{}:split:{"="}
+                if:{len:{kv} > 1, {req:cookies[kv[0]:strip:{}] = kv[1]:strip:{}}}
+            }}
+        }}
+        length = int:{req:headers:get:{"content-length", "0"}}
+        transfer = req:headers:get:{"transfer-encoding", ""}:lower:{}
+        if:{transfer == "chunked", {
+            req:body = ""
+            while:{True, {
+                size_line = conn:recvline:{}:strip:{}
+                size_text = size_line:split:{";"}[0]
+                size = int:{size_text, 16}
+                if:{size == 0, {
+                    while:{True, {
+                        trailer = conn:recvline:{}
+                        if:{trailer == "\r\n" or trailer == "\n" or trailer == "", {break:{}}}
+                    }}
+                    break:{}
+                }}
+                remaining = size
+                while:{remaining > 0, {
+                    data = conn:recv:{remaining}
+                    if:{data == "", {break:{}}}
+                    req:body = req:body + data
+                    remaining = remaining - len:{data}
+                }}
+                conn:recvline:{}
+            }}
+        }, {
+            if:{length > 0, {
+                if:{length > 16777216, {return:{None}}}
+                remaining = length
+                while:{remaining > 0, {
+                    chunk = conn:recv:{remaining}
+                    if:{chunk == "", {break:{}}}
+                    req:body = req:body + chunk
+                    remaining = remaining - len:{chunk}
+                }}
+            }}
+        }}
+        req:text = req:body
+        content_type = req:headers:get:{"content-type", ""}:lower:{}
+        if:{"application/x-www-form-urlencoded" in content_type, {
+            req:form = _parse_pairs:{req:body}
+        }, {req:form = [=]}}
+        return:{req}
+    }}
+
+    response = fn:{{self, value}, {
+        if:{type:{value} == type:{LoigaResponse:{}}, {return:{value}}}
+        return:{LoigaResponse:{value}}
+    }}
+
+    send_response = fn:{{self, conn, value, method}, {
+        res = self:response:{value}
+        body = res:body
+        code = res:status_code
+        headers = res:headers
+        if:{not ("content-type" in headers) and not ("Content-Type" in headers), {headers["Content-Type"] = "text/html; charset=utf-8"}}
+        transfer = headers:get:{"Transfer-Encoding", headers:get:{"transfer-encoding", ""}}
+        chunked = transfer:lower:{} == "chunked"
+        if:{not chunked and not ("Content-Length" in headers) and not ("content-length" in headers), {headers["Content-Length"] = str:{len:{body}}}}
+        if:{not ("Connection" in headers) and not ("connection" in headers), {headers["Connection"] = "close"}}
+        status_line = "HTTP/1.1 " + str:{code} + " " + _reason:{code} + "\r\n"
+        output = status_line
+        for:{key, headers:keys:{}, {output = output + str:{key} + ": " + str:{headers[key]} + "\r\n"}}
+        output = output + "\r\n"
+        if:{method != "HEAD" and code != 204 and code != 304, {
+            if:{chunked, {
+                if:{body != "", {chunk_size = hex:{len:{body}}[slice:{2, None}]
+                output = output + chunk_size + "\r\n" + body + "\r\n"}}
+                output = output + "0\r\n\r\n"
+            }, {output = output + body}}
+        }}
+        conn:send:{output}
+    }}
+
+    handle = fn:{{self, conn, remote_addr}, {
+        req = self:read_request:{conn, remote_addr}
+        if:{req == None, {return:{None}}}
+        static_res = self:serve_static:{req}
+        if:{static_res != None, {
+            self:send_response:{conn, static_res, req:method}
+            return:{None}
+        }}
+        found = self:find_route:{req:method, req:path}
+        if:{not found[2], {
+            path_exists = False
+            for:{entry, self:routes, {
+                matched_path = self:match_path:{entry["path"], req:path}
+                if:{matched_path[0], {path_exists = True}}
+            }}
+            if:{path_exists, {
+                self:send_response:{conn, LoigaResponse:{"Method Not Allowed", 405}, req:method}
+            }, {
+                self:send_response:{conn, LoigaResponse:{"Not Found", 404}, req:method}
+            }}
+            return:{None}
+        }}
+        req:path_params = found[1]
+        try:{{
+            result = found[0]:{req}
+            self:send_response:{conn, result, req:method}
+        }, e, {
+            self:send_response:{conn, LoigaResponse:{"Internal Server Error", 500}, req:method}
+        }}
+        return:{None}
+    }}
+
+    serve_static = fn:{{self, req}, {
+        prefix = self:static_url_path
+        if:{not req:path:startswith:{prefix + "/"}, {return:{None}}}
+        relative = _decode:{req:path[slice:{len:{prefix} + 1, None}]}
+        if:{".." in relative or relative:startswith:{"/"} or "\\" in relative, {return:{LoigaResponse:{"Forbidden", 403}}}}
+        file = open:{self:static_folder + "/" + relative, "rb"}
+        data = file:read:{}
+        file:close:{}
+        return:{LoigaResponse:{data, 200, ["Content-Type" = _mime:{relative}]}}
+    }}
+
+    run = fn:{{self, host = "127.0.0.1", port = 5000}, {
+        server = socket:server:{port, host = host}
+        self:server = server
+        self:running = True
+        print:{"Loiga ouvindo em " + host + ":" + str:{port}}
+        while:{self:running, {
+            accepted = server:accept:{}
+            conn = accepted[0]
+            remote = accepted[1]
+            try:{{self:handle:{conn, remote}}, e, {
+                print:{"Loiga: erro ao processar " + remote}
+            }}
+            conn:close:{}
+        }}
+        server:close:{}
+    }}
+
+    stop = fn:{{self}, {
+        self:running = False
+        if:{self:server != None, {self:server:close:{}}}
+    }}
+}
