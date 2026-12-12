@@ -1,1 +1,220 @@
-base = fn : {{a},{print:{"disse: ",a}}}
+
+context socket
+context json
+
+# ============================================================
+# RESPONSE
+# ============================================================
+
+Response = class:{
+    init = fn:{{self, status_code, reason, headers, body, url}, {
+        self:status_code = status_code
+        self:reason = reason
+        self:headers = headers
+        self:content = body
+        self:text = body
+        self:url = url
+        self:ok = status_code >= 200 and status_code < 400
+        self:encoding = "utf-8"
+    }}
+
+    json = fn:{{self}, {
+        return:{json:loads:{self:text}}
+    }}
+
+    raise_for_status = fn:{{self}, {
+        if:{self:status_code >= 400, {
+            raise:{Exception:{f"HTTP error {self:status_code}: {self:reason}"}}
+        }}
+    }}
+}
+
+# ============================================================
+# URL PARSER
+# ============================================================
+
+parse_url = fn:{{url}, {
+    scheme = "http"
+    rest = url
+
+    if:{"https://" in url, {
+        scheme = "https"
+        rest = url:replace:{"https://", ""}
+    }, {
+        rest = url:replace:{"http://", ""}
+    }}
+
+    parts = rest:split:{"/", 1}
+    host = parts[0]
+    path = "/"
+
+    if:{len:{parts} > 1, {
+        path = "/" + parts[1]
+    }}
+
+    port = 80
+
+    if:{scheme == "https", {
+        port = 443
+    }}
+
+    host_parts = host:split:{":"}
+
+    if:{len:{host_parts} > 1, {
+        host = host_parts[0]
+        port = int:{host_parts[1]}
+    }}
+
+    return:{[scheme, host, port, path]}
+}}
+
+# ============================================================
+# HTTP REQUEST
+# ============================================================
+
+request = fn:{{method, url, **kwargs}, {
+    [scheme, host, port, path] = parse_url:{url}
+
+    headers = [
+        "Host" = host,
+        "Connection" = "close",
+        "User-Agent" = "Zyn-Requests/0.1",
+        "Accept" = "*/*"
+    ]
+
+    custom_headers = kwargs:get:{"headers", [=]}
+
+    headers:update:{custom_headers}
+
+    body = ""
+
+    data = kwargs:get:{"data", None}
+    json_data = kwargs:get:{"json", None}
+
+    if:{json_data != None, {
+        body = json:dumps:{json_data}
+        headers["Content-Type"] = "application/json"
+    }, {
+        if:{data != None, {
+            body = str:{data}
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        }}
+    }}
+
+    if:{body != "", {
+        headers["Content-Length"] = str:{len:{body}}
+    }}
+
+    # Cria a conexão TCP/TLS.
+    conn = socket:connect:{
+        host,
+        port,
+        tls = scheme == "https",
+        verify = kwargs:get:{"verify", True}
+    }
+
+    timeout = kwargs:get:{"timeout", None}
+
+    if:{timeout != None, {
+        conn:settimeout:{timeout}
+    }}
+
+    # Monta a requisição HTTP.
+    packet = method + " " + path + " HTTP/1.1\r\n"
+
+    for:{[key, value], headers:items:{}, {
+        packet = packet + key + ": " + str:{value} + "\r\n"
+    }}
+
+    packet = packet + "\r\n" + body
+
+    conn:sendall:{packet}
+
+    # Lê a resposta até o servidor fechar a conexão.
+    raw = ""
+
+    while:{True, {
+        chunk = conn:recv:{4096}
+
+        if:{chunk == "", {
+            break:{}
+        }}
+
+        raw = raw + chunk
+    }}
+
+    conn:close:{}
+
+    # Separa cabeçalhos e corpo.
+    separator = raw:find:{"\r\n\r\n"}
+
+    if:{separator == -1, {
+        raise:{IOError:{"Resposta HTTP inválida"}}
+    }}
+
+    header_text = raw[slice:{0, separator}]
+    response_body = raw[slice:{separator + 4}]
+
+    lines = header_text:splitlines:{}
+    status_parts = lines[0]:split:{}
+
+    status_code = int:{status_parts[1]}
+    reason = ""
+
+    if:{len:{status_parts} > 2, {
+        reason = " ".join:{status_parts[slice:{2, None}]}
+    }}
+
+    response_headers = [=]
+
+    for:{line, lines[slice:{1, None}], {
+        colon = line:find:{":"}
+
+        if:{colon != -1, {
+            key = line[slice:{0, colon}]:strip:{}:lower:{}
+            value = line[slice:{colon + 1, None}]:strip:{}
+
+            response_headers[key] = value
+        }}
+    }}
+
+    return:{Response:{
+        status_code,
+        reason,
+        response_headers,
+        response_body,
+        url
+    }}
+}}
+
+# ============================================================
+# HTTP METHODS
+# ============================================================
+
+get = fn:{{url, **kwargs}, {
+    return:{request:{"GET", url, **kwargs}}
+}}
+
+post = fn:{{url, **kwargs}, {
+    return:{request:{"POST", url, **kwargs}}
+}}
+
+put = fn:{{url, **kwargs}, {
+    return:{request:{"PUT", url, **kwargs}}
+}}
+
+patch = fn:{{url, **kwargs}, {
+    return:{request:{"PATCH", url, **kwargs}}
+}}
+
+delete = fn:{{url, **kwargs}, {
+    return:{request:{"DELETE", url, **kwargs}}
+}}
+
+head = fn:{{url, **kwargs}, {
+    return:{request:{"HEAD", url, **kwargs}}
+}}
+
+options = fn:{{url, **kwargs}, {
+    return:{request:{"OPTIONS", url, **kwargs}}
+}}
