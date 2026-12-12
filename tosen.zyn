@@ -3,6 +3,10 @@ context socket
 context json
 
 # ============================================================
+# TOSEN - HTTP CLIENT
+# ============================================================
+
+# ============================================================
 # RESPONSE
 # ============================================================
 
@@ -19,14 +23,21 @@ Response = class:{
     }}
 
     json = fn:{{self}, {
-        return:{json:loads:{self:text}}
+        return:{json:loads:{self:content}}
     }}
 
     raise_for_status = fn:{{self}, {
         if:{self:status_code >= 400, {
-            raise:{Exception:{f"HTTP error {self:status_code}: {self:reason}"}}
+            raise:{Exception:{
+                f"HTTP error {self:status_code}: {self:reason}"
+            }}
         }}
+
         return:{None}
+    }}
+
+    __str__ = fn:{{self}, {
+        return:{f"<Response [{self:status_code}]>"}
     }}
 }
 
@@ -45,19 +56,22 @@ parse_url = fn:{{url}, {
         if:{rest:startswith:{"http://"}, {
             rest = rest[slice:{7}]
         }, {
-            raise:{ValueError:{"URL deve começar com http:// ou https://"}}
+            raise:{ValueError:{"URL precisa começar com http:// ou https://"}}
         }}
     }}
 
+    # Remove fragmento.
     fragment = rest:find:{"#"}
+
     if:{fragment != -1, {
         rest = rest[slice:{0, fragment}]
     }}
 
+    # Descobre onde termina o host.
+    host_end = len:{rest}
+
     slash = rest:find:{"/"}
     question = rest:find:{"?"}
-
-    host_end = len:{rest}
 
     if:{slash != -1 and slash < host_end, {
         host_end = slash
@@ -72,6 +86,7 @@ parse_url = fn:{{url}, {
 
     if:{host_end < len:{rest}, {
         path = rest[slice:{host_end}]
+
         if:{path:startswith:{"?"}, {
             path = "/" + path
         }}
@@ -81,12 +96,14 @@ parse_url = fn:{{url}, {
         raise:{ValueError:{"Host inválido"}}
     }}
 
+    # Porta padrão.
     port = 80
 
     if:{scheme == "https", {
         port = 443
     }}
 
+    # Porta personalizada.
     host_parts = host:split:{":"}
 
     if:{len:{host_parts} > 1, {
@@ -94,7 +111,109 @@ parse_url = fn:{{url}, {
         port = int:{host_parts[1]}
     }}
 
+    if:{port < 1 or port > 65535, {
+        raise:{ValueError:{"Porta inválida"}}
+    }}
+
     return:{[scheme, host, port, path]}
+}}
+
+# ============================================================
+# HTTP RESPONSE PARSER
+# ============================================================
+
+parse_response = fn:{{raw, url, method}, {
+    separator = raw:find:{"\r\n\r\n"}
+
+    if:{separator == -1, {
+        raise:{IOError:{
+            "Resposta HTTP sem separador entre cabeçalho e corpo"
+        }}
+    }}
+
+    header_text = raw[slice:{0, separator}]
+    response_body = raw[slice:{separator + 4}]
+
+    lines = header_text:splitlines:{}
+
+    if:{len:{lines} == 0, {
+        raise:{IOError:{"Resposta HTTP vazia"}}
+    }}
+
+    # Procura a linha de status.
+    status_line = ""
+    status_index = -1
+    index = 0
+
+    for:{line, lines, {
+        clean = line:strip:{}
+
+        if:{clean:startswith:{"HTTP/"}, {
+            status_line = clean
+            status_index = index
+            break:{}
+        }}
+
+        index = index + 1
+    }}
+
+    if:{status_line == "", {
+        raise:{IOError:{
+            f"Não foi encontrada uma linha de status HTTP. Resposta: {header_text}"
+        }}
+    }}
+
+    status_parts = status_line:split:{}
+
+    if:{len:{status_parts} < 2, {
+        raise:{IOError:{f"Status HTTP inválido: {status_line}"}}
+    }}
+
+    status_code = int:{status_parts[1]}
+
+    reason = ""
+
+    if:{len:{status_parts} > 2, {
+        reason_parts = status_parts[slice:{2, None}]
+        reason = " ":join:{reason_parts}
+    }}
+
+    # Cabeçalhos.
+    response_headers = [=]
+
+    index = status_index + 1
+
+    while:{index < len:{lines}, {
+        line = lines[index]
+        colon = line:find:{":"}
+
+        if:{colon > 0, {
+            key = line[slice:{0, colon}]:strip:{}:lower:{}
+            value = line[slice:{colon + 1, None}]:strip:{}
+
+            # Suporta cabeçalhos repetidos.
+            if:{key in response_headers, {
+                response_headers[key] = response_headers[key] + ", " + value
+            }, {
+                response_headers[key] = value
+            }}
+        }}
+
+        index = index + 1
+    }}
+
+    # HEAD nunca possui corpo.
+    if:{method == "HEAD", {
+        response_body = ""
+    }}
+
+    return:{Response:{
+        status_code,
+        reason,
+        response_headers,
+        response_body,
+        url
+    }}
 }}
 
 # ============================================================
@@ -104,15 +223,33 @@ parse_url = fn:{{url}, {
 request = fn:{{method, url, **kwargs}, {
     [scheme, host, port, path] = parse_url:{url}
 
+    # --------------------------------------------------------
+    # HEADERS
+    # --------------------------------------------------------
+
+    host_header = host
+
+    if:{(scheme == "http" and port != 80) or (scheme == "https" and port != 443), {
+        host_header = host + ":" + str:{port}
+    }}
+
     headers = [
-        "Host" = host,
+        "Host" = host_header,
         "Connection" = "close",
-        "User-Agent" = "Tosen/0.1",
-        "Accept" = "*/*"
+        "User-Agent" = "Tosen/0.2",
+        "Accept" = "*/*",
+        "Accept-Encoding" = "identity"
     ]
 
     custom_headers = kwargs:get:{"headers", [=]}
-    headers:update:{custom_headers}
+
+    if:{custom_headers != None, {
+        headers:update:{custom_headers}
+    }}
+
+    # --------------------------------------------------------
+    # REQUEST BODY
+    # --------------------------------------------------------
 
     body = ""
 
@@ -125,13 +262,20 @@ request = fn:{{method, url, **kwargs}, {
     }, {
         if:{data != None, {
             body = str:{data}
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+            if:{not ("Content-Type" in headers), {
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            }}
         }}
     }}
 
     if:{body != "", {
         headers["Content-Length"] = str:{len:{body}}
     }}
+
+    # --------------------------------------------------------
+    # CONNECTION
+    # --------------------------------------------------------
 
     timeout = kwargs:get:{"timeout", None}
     verify = kwargs:get:{"verify", True}
@@ -147,17 +291,28 @@ request = fn:{{method, url, **kwargs}, {
         conn:settimeout:{timeout}
     }}
 
-    packet = method + " " + path + " HTTP/1.1\r\n"
+    # --------------------------------------------------------
+    # BUILD REQUEST
+    # --------------------------------------------------------
+
+    packet = method + " " + path + " HTTP/1.0\r\n"
 
     for:{[key, value], headers:items:{}, {
-        packet = packet + key + ": " + str:{value} + "\r\n"
+        packet = packet + str:{key} + ": " + str:{value} + "\r\n"
     }}
 
     packet = packet + "\r\n" + body
 
+    # --------------------------------------------------------
+    # SEND
+    # --------------------------------------------------------
+
     conn:sendall:{packet}
 
-    # Lê a resposta.
+    # --------------------------------------------------------
+    # RECEIVE
+    # --------------------------------------------------------
+
     raw = ""
 
     while:{True, {
@@ -172,56 +327,11 @@ request = fn:{{method, url, **kwargs}, {
 
     conn:close:{}
 
-    # Separa cabeçalho e corpo.
-    separator = raw:find:{"\r\n\r\n"}
+    # --------------------------------------------------------
+    # PARSE
+    # --------------------------------------------------------
 
-    if:{separator == -1, {
-        raise:{IOError:{"Resposta HTTP inválida"}}
-    }}
-
-    header_text = raw[slice:{0, separator}]
-    response_body = raw[slice:{separator + 4}]
-
-    lines = header_text:splitlines:{}
-
-    if:{len:{lines} == 0, {
-        raise:{IOError:{"Resposta HTTP sem cabeçalhos"}}
-    }}
-
-    status_parts = lines[0]:split:{}
-
-    if:{len:{status_parts} < 2, {
-        raise:{IOError:{"Status HTTP inválido"}}
-    }}
-
-    status_code = int:{status_parts[1]}
-    reason = ""
-
-    if:{len:{status_parts} > 2, {
-        reason_parts = status_parts[slice:{2, None}]
-        reason = " ":join:{reason_parts}
-    }}
-
-    response_headers = [=]
-
-    for:{line, lines[slice:{1, None}], {
-        colon = line:find:{":"}
-
-        if:{colon != -1, {
-            key = line[slice:{0, colon}]:strip:{}:lower:{}
-            value = line[slice:{colon + 1, None}]:strip:{}
-
-            response_headers[key] = value
-        }}
-    }}
-
-    return:{Response:{
-        status_code,
-        reason,
-        response_headers,
-        response_body,
-        url
-    }}
+    return:{parse_response:{raw, url, method}}
 }}
 
 # ============================================================
