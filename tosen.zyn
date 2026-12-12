@@ -104,11 +104,25 @@ parse_url = fn:{{url}, {
     }}
 
     # Porta personalizada.
-    host_parts = host:split:{":"}
+    colon = host:find:{":"}
 
-    if:{len:{host_parts} > 1, {
-        host = host_parts[0]
-        port = int:{host_parts[1]}
+    if:{colon != -1, {
+        port_text = host[slice:{colon + 1}]
+
+        if:{port_text == "", {
+            raise:{ValueError:{"Porta não informada na URL"}}
+        }}
+
+        if:{not port_text:isdigit:{}, {
+            raise:{ValueError:{"Porta inválida: " + port_text}}
+        }}
+
+        port = int:{port_text}
+        host = host[slice:{0, colon}]
+    }}
+
+    if:{host == "", {
+        raise:{ValueError:{"Host inválido"}}
     }}
 
     if:{port < 1 or port > 65535, {
@@ -163,13 +177,20 @@ parse_response = fn:{{raw, url, method}, {
         }}
     }}
 
+    # Divide o status.
     status_parts = status_line:split:{}
 
     if:{len:{status_parts} < 2, {
         raise:{IOError:{f"Status HTTP inválido: {status_line}"}}
     }}
 
-    status_code = int:{status_parts[1]}
+    status_text = status_parts[1]
+
+    if:{status_text == "" or not status_text:isdigit:{}, {
+        raise:{IOError:{f"Código HTTP inválido: {status_line}"}}
+    }}
+
+    status_code = int:{status_text}
 
     reason = ""
 
@@ -191,7 +212,6 @@ parse_response = fn:{{raw, url, method}, {
             key = line[slice:{0, colon}]:strip:{}:lower:{}
             value = line[slice:{colon + 1, None}]:strip:{}
 
-            # Suporta cabeçalhos repetidos.
             if:{key in response_headers, {
                 response_headers[key] = response_headers[key] + ", " + value
             }, {
@@ -236,7 +256,7 @@ request = fn:{{method, url, **kwargs}, {
     headers = [
         "Host" = host_header,
         "Connection" = "close",
-        "User-Agent" = "Tosen/0.2",
+        "User-Agent" = "Tosen/0.3",
         "Accept" = "*/*",
         "Accept-Encoding" = "identity"
     ]
